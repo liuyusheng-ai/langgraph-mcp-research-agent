@@ -210,3 +210,62 @@ def test_json_list_parsing_is_tolerant() -> None:
     assert _json_list("```json\n[\"x\"]\n```") == ["x"]
     assert _json_list("没有数组") == []
     assert _json_list("[不是 json]") == []
+
+
+def test_zero_budget_does_not_start_a_tool_or_writer(tmp_path):
+    tool = ScriptedTool("ready", [[evidence("unused")]])
+    result = make_agent(tmp_path, [tool], call_budget=0).run("x")
+    assert tool.calls == 0
+    assert result["status"] == "insufficient_evidence"
+    assert result["stopped_reason"] == "budget_exhausted"
+    assert result["evaluation"]["tool_call_count"] == 0
+    assert result["evaluation"]["harness_blocked_count"] == 1
+
+
+def test_all_transient_attempts_cost_one_logical_call(tmp_path):
+    tool = ScriptedTool("flaky", [TransientToolError("busy")] * 3)
+    result = make_agent(tmp_path, [tool], max_retries=2, call_budget=1).run("x")
+    assert result["remaining_budget"] == 0
+    assert result["evaluation"]["tool_call_count"] == 1
+    assert result["tool_calls"][0]["attempts"] == tool.calls == 3
+    assert result["tool_calls"][0]["status"] == "failed"
+    assert result["evaluation"]["tool_success_rate"] == 0
+
+
+def test_duplicate_source_keeps_first_evidence_and_stable_citation_order(tmp_path):
+    duplicate = Evidence(title="later", content="later", source="a", tool="second")
+    first = ScriptedTool("first", [[evidence("a")]])
+    second = ScriptedTool("second", [[duplicate, evidence("b")]])
+    result = make_agent(tmp_path, [first, second]).run("x")
+    assert [item["title"] for item in result["evidence"]] == ["a", "b"]
+    assert "关于 a 的资料 [1]" in result["report"]
+    assert "关于 b 的资料 [2]" in result["report"]
+    assert [call["result_count"] for call in result["tool_calls"]] == [1, 2]
+
+
+def test_failed_writer_resumes_without_replanning_or_changing_budget(tmp_path):
+    class CrashingWriter(DemoResearchModel):
+        def write_report(self, query, evidence):
+            raise RuntimeError("model unavailable")
+
+    class ResumeWriter(DemoResearchModel):
+        def plan(self, query):
+            pytest.fail("planning already finished")
+
+    tool = ScriptedTool("source", [[evidence("a")]])
+    with pytest.raises(RuntimeError, match="model unavailable"):
+        make_agent(tmp_path, [tool], model=CrashingWriter(), call_budget=2).run("x", "writer")
+    result = make_agent(tmp_path, [tool], model=ResumeWriter()).run("ignored", "writer", resume=True)
+    assert tool.calls == 1
+    assert result["remaining_budget"] == 1
+    assert result["query"] == "x"
+    assert result["evaluation"]["task_completed"] is True
+
+
+def test_ratios_distinguish_blocked_empty_and_failed_calls():
+    calls = ["not_configured", "success", "empty", "timeout", "failed", "loop_blocked", "budget_exhausted"]
+    metrics = evaluate_run({"tool_calls": [{"status": status} for status in calls]})
+    assert metrics["tool_call_count"] == 4
+    assert metrics["harness_blocked_count"] == 3
+    assert metrics["tool_success_rate"] == 0.5
+    assert metrics["effective_result_rate"] == 0.25

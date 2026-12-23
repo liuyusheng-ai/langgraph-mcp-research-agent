@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -29,6 +30,21 @@ class Evidence:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def validate_results(results: list[Evidence], limit: int) -> list[Evidence]:
+    """Enforce the same tool contract before caching or passing evidence to a writer."""
+    if not isinstance(results, list):
+        raise ToolError("工具必须返回 Evidence 列表")
+    for item in results:
+        if not isinstance(item, Evidence) or not all(
+            isinstance(field, str) and field.strip()
+            for field in (item.title, item.content, item.source, item.tool)
+        ):
+            raise ToolError("证据缺少标题、正文、来源或工具名")
+        if type(item.score) not in (int, float) or not math.isfinite(item.score):
+            raise ToolError("证据分数必须为有限数值")
+    return results[:limit]
 
 
 @dataclass(frozen=True)

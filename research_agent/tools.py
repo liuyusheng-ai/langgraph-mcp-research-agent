@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 from dataclasses import dataclass
@@ -11,6 +12,7 @@ from typing import Callable, Protocol
 
 import requests
 
+from .deadline import remaining_timeout
 from .mcp_client import MCPClient
 from .models import Evidence, ToolError, TransientToolError
 
@@ -65,7 +67,7 @@ class LocalRAGTool:
     available = True
 
     def __init__(self, documents: list[dict[str, str]] | None = None) -> None:
-        self.documents = documents or DEFAULT_KNOWLEDGE
+        self.documents = DEFAULT_KNOWLEDGE if documents is None else documents
 
     def search(self, query: str, limit: int = 3) -> list[Evidence]:
         query_tokens = tokens(query)
@@ -86,6 +88,36 @@ class LocalRAGTool:
         return sorted(ranked, key=lambda item: item.score, reverse=True)[:limit]
 
 
+def _text(value: object) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _web_evidence(results: object, source_key: str, content_key: str, limit: int) -> list[Evidence]:
+    if not isinstance(results, list):
+        raise ToolError("网页搜索返回格式异常，应为结果数组")
+    evidence = []
+    for item in results:
+        if len(evidence) >= limit:
+            break
+        if not isinstance(item, dict):
+            continue
+        source, content = _text(item.get(source_key)), _text(item.get(content_key))
+        if not source or not content:
+            continue
+        try:
+            score = float(item.get("score", 0))
+        except (TypeError, ValueError, OverflowError):
+            score = 0.0
+        evidence.append(Evidence(
+            title=_text(item.get("title")) or "网页资料",
+            content=content,
+            source=source,
+            tool="web_search",
+            score=score if math.isfinite(score) else 0.0,
+        ))
+    return evidence
+
+
 class WebSearchTool:
     """Tavily-backed web search with an explicit offline demo fallback."""
 
@@ -93,7 +125,7 @@ class WebSearchTool:
     available = True
 
     def __init__(self, api_key: str | None = None) -> None:
-        self.api_key = api_key or os.getenv("TAVILY_API_KEY")
+        self.api_key = os.getenv("TAVILY_API_KEY") if api_key is None else api_key
         self.offline = LocalRAGTool(
             [
                 {
@@ -130,25 +162,21 @@ class WebSearchTool:
                     "max_results": limit,
                     "search_depth": "basic",
                 },
-                timeout=10,
+                timeout=remaining_timeout(10),
+                allow_redirects=False,
             )
-        except (requests.Timeout, requests.ConnectionError) as exc:
-            raise TransientToolError(f"网页搜索暂时不可用：{exc}") from exc
+        except (requests.Timeout, requests.ConnectionError):
+            raise TransientToolError("网页搜索连接失败或超时") from None
         if response.status_code == 429 or response.status_code >= 500:
             raise TransientToolError(f"网页搜索返回 {response.status_code}")
-        if response.status_code >= 400:
+        if not 200 <= response.status_code < 300:
             raise ToolError(f"网页搜索请求被拒绝：{response.status_code}")
-        return [
-            Evidence(
-                title=item.get("title", "网页资料"),
-                content=item.get("content", ""),
-                source=item.get("url", ""),
-                tool=self.name,
-                score=float(item.get("score", 0)),
-            )
-            for item in response.json().get("results", [])
-            if item.get("url")
-        ]
+        try:
+            payload = response.json()
+        except ValueError:
+            raise ToolError("网页搜索返回格式异常，应为 JSON") from None
+        results = payload.get("results") if isinstance(payload, dict) else None
+        return _web_evidence(results, "url", "content", limit)
 
 
 class MetaSearchTool:
@@ -183,30 +211,24 @@ class MetaSearchTool:
         last_error: Exception | None = None
         for round_index in range(self.rounds):
             if round_index:
-                time.sleep(self.backoff_seconds * round_index)
+                delay = self.backoff_seconds * round_index
+                if delay >= remaining_timeout():
+                    raise TimeoutError("剩余时间不足以再次搜索")
+                time.sleep(delay)
             for backend in self.backends:
                 try:
-                    results = DDGS(timeout=8).text(query, max_results=limit, backend=backend)
+                    results = DDGS(timeout=remaining_timeout(8)).text(query, max_results=limit, backend=backend)
                 except (RatelimitException, TimeoutException) as exc:
                     last_error = exc
                     continue
                 except DDGSException:
                     # "No results found" from one backend: try the next one before calling it empty.
                     continue
-                evidence = [
-                    Evidence(
-                        title=item.get("title") or "网页资料",
-                        content=item.get("body") or "",
-                        source=item["href"],
-                        tool=self.name,
-                    )
-                    for item in results
-                    if item.get("href") and item.get("body")
-                ]
+                evidence = _web_evidence(results, "href", "body", limit)
                 if evidence:
-                    return evidence[:limit]
+                    return evidence
         if last_error is not None:
-            raise TransientToolError(f"网页搜索暂时不可用：{last_error}")
+            raise TransientToolError("网页搜索暂时不可用，请检查限流或超时")
         return []
 
 
@@ -237,30 +259,31 @@ class MCPResearchTool:
         contents = self.client.call_tool_sync(
             self.tool_name, self.argument_builder(query, limit)
         )
-        items: list = []
+        evidence = []
         for content in contents:
             try:
                 parsed = json.loads(content)
             except (TypeError, ValueError):
                 parsed = content
-            items.extend(parsed if isinstance(parsed, list) else [parsed])
-        return [self._to_evidence(item) for item in items[:limit]]
+            for item in parsed if isinstance(parsed, list) else [parsed]:
+                if len(evidence) >= limit:
+                    return evidence
+                result = self._to_evidence(item)
+                if result is not None:
+                    evidence.append(result)
+        return evidence
 
-    def _to_evidence(self, item) -> Evidence:
+    def _to_evidence(self, item: object) -> Evidence | None:
         # Servers that return {"title", "source", "content"} keep their own source;
         # plain text gets a stable source from its content so duplicates collapse.
-        if isinstance(item, dict) and item.get("content"):
-            return Evidence(
-                title=str(item.get("title") or "MCP 结果"),
-                content=str(item["content"]),
-                source=str(item.get("source") or self._content_source(item["content"])),
-                tool=self.name,
-            )
-        content = item if isinstance(item, str) else json.dumps(item, ensure_ascii=False)
+        fields = item if isinstance(item, dict) else {"content": item}
+        content = _text(fields.get("content"))
+        if not content:
+            return None
         return Evidence(
-            title="MCP 结果",
+            title=_text(fields.get("title")) or "MCP 结果",
             content=content,
-            source=self._content_source(content),
+            source=_text(fields.get("source")) or self._content_source(content),
             tool=self.name,
         )
 
@@ -274,5 +297,6 @@ class ResearchToolbox:
     tools: list[ResearchTool]
 
     @classmethod
-    def default(cls, mcp_client: MCPClient | None = None) -> "ResearchToolbox":
-        return cls([WebSearchTool(), LocalRAGTool(), MCPResearchTool(client=mcp_client)])
+    def default(cls, mcp_client: MCPClient | None = None, *, offline: bool = False) -> "ResearchToolbox":
+        web = WebSearchTool(api_key="" if offline else None)
+        return cls([web, LocalRAGTool(), MCPResearchTool(client=mcp_client)])
