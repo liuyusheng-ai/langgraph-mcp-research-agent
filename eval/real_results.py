@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import csv
 import json
+from math import sqrt
 from pathlib import Path
 
 from research_agent.evaluation import citation_stats, percentile, report_body
 from research_agent.models import EXECUTED_STATUSES
 
 OUT = Path(__file__).resolve().parent / "real"
+CACHED_MS = 5  # a search answered from the shared query cache takes a few milliseconds at most
 
 
 def _retrieval_failed(row: dict) -> bool:
@@ -169,6 +171,69 @@ def _print_counts(config: str, rows: list[dict], summary: dict, saved: dict) -> 
     print(f"  当前最近秩 P50 {summary['latency_p50_s']} s，存档 {saved['latency_p50_s']} s")
 
 
+def _print_time(config: str, rows: list[dict]) -> None:
+    """Search time depends on what an earlier configuration left in the cache, so report the rest separately."""
+    calls = [call for row in rows for call in row["tool_calls"]]
+    outside_search = [row["latency_ms"] - sum(call["elapsed_ms"] for call in row["tool_calls"]) for row in rows]
+    print(f"{config} 每题搜索 {len(calls) / len(rows):.1f} 次，共 {len(calls)} 次："
+          f"{CACHED_MS} 毫秒内返回（缓存）{sum(call['elapsed_ms'] <= CACHED_MS for call in calls)} 次，"
+          f"超时 {sum(call['status'] == 'timeout' for call in calls)} 次。"
+          f"模型用时 P50 {percentile(outside_search, 50) / 1000:.1f} s")
+
+
+def _wilson(hits: int, n: int) -> tuple[float, float]:
+    z, rate = 1.96, hits / n
+    center = (rate + z * z / (2 * n)) / (1 + z * z / n)
+    margin = z * sqrt(rate * (1 - rate) / n + z * z / (4 * n * n)) / (1 + z * z / n)
+    return center - margin, center + margin
+
+
+def corrected_rate(yes: int, total: int, reviewed: list[tuple[str, str]]) -> tuple[float, float, float] | None:
+    """Share that is really "是", with a 95% interval, all in percent.
+
+    `reviewed` holds (judge, reviewer) pairs. Each verdict of the judge is weighted by how often the
+    reviewer said "是" to it. The interval joins the two Wilson intervals (MOVER) and covers only the
+    sampling error of the review, not mistakes of the reviewer.
+    """
+    estimate = below = above = 0.0
+    for verdict, count in (("是", yes), ("否", total - yes)):
+        if not count:
+            continue
+        labels = [reviewer for judge, reviewer in reviewed if judge == verdict]
+        if not labels:
+            return None
+        share, hits = count / total, labels.count("是")
+        low, high = _wilson(hits, len(labels))
+        estimate += share * hits / len(labels)
+        below += (share * (hits / len(labels) - low)) ** 2
+        above += (share * (high - hits / len(labels))) ** 2
+    return 100 * estimate, 100 * (estimate - sqrt(below)), 100 * (estimate + sqrt(above))
+
+
+def _print_corrected(config: str, rows: list[dict], reviews: list[dict]) -> None:
+    judged = {
+        "key_point": ("要点召回", [k["covered"] for r in rows if r["type"] != "unanswerable" for k in r["key_points"]]),
+        "claim": ("引用忠实度", [c["supported"] for r in rows if r["type"] != "unanswerable" for c in r["claims"]]),
+    }
+    parts = []
+    for kind, (name, verdicts) in judged.items():
+        pairs = [(r["judge"], r["reviewer_claude"].strip()) for r in reviews
+                 if r["kind"] == kind and r["reviewer_claude"].strip()]
+        result = corrected_rate(sum(verdicts), len(verdicts), pairs) if verdicts else None
+        if result:
+            parts.append(f"{name} {result[0]:.1f}%（95% 区间 {result[1]:.1f}% 到 {result[2]:.1f}%，抽检 {len(pairs)} 条）")
+    if parts:
+        print(f"{config} 按抽检校正：" + "，".join(parts))
+
+
+def _reviews(directory: Path) -> list[dict]:
+    path = directory / "spot_check.csv"
+    if not path.is_file():
+        return []
+    with path.open(encoding="utf-8-sig", newline="") as handle:
+        return [row for row in csv.DictReader(handle) if row.get("reviewer_claude")]
+
+
 def audit(directory: Path) -> int:
     """Recount existing judgments. No search, model, or changes to the stored run."""
     try:
@@ -180,11 +245,14 @@ def audit(directory: Path) -> int:
             raise ValueError("不支持的评测版本")
         if not 0 < count <= len(questions) or not data["rows"] or data["rows"].keys() != data["summary"].keys():
             raise ValueError("题量或配置不匹配")
+        reviews = _reviews(directory)
         print("仅核对题目、已存判断与汇总，未调用模型或搜索。")
         for config, rows in data["rows"].items():
             saved = data["summary"][config]
             summary = _check_rows(config, questions[:count], rows, saved, version)
             _print_counts(config, rows, summary, saved)
+            _print_time(config, rows)
+            _print_corrected(config, rows, reviews)
     except (OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
         print(f"核对失败：{exc}")
         return 1

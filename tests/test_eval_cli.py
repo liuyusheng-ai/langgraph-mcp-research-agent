@@ -150,3 +150,37 @@ def test_audit_rejects_inconsistent_aggregates(tmp_path, monkeypatch, field):
     data["summary"]["planner"][field] = -1
     (tmp_path / "results.json").write_text(json.dumps(data), encoding="utf-8")
     assert invoke(monkeypatch, "--audit", "--out", tmp_path) != 0
+
+
+def test_audit_separates_model_time_from_search_time(monkeypatch, capsys):
+    """Total latency is not comparable: the second configuration found every search in the cache."""
+    assert invoke(monkeypatch, "--audit") == 0
+    out = capsys.readouterr().out
+    assert "planner 每题搜索 3.0 次，共 90 次：5 毫秒内返回（缓存）65 次，超时 14 次。模型用时 P50 5.1 s" in out
+    assert "no_planner 每题搜索 1.0 次，共 30 次：5 毫秒内返回（缓存）30 次，超时 0 次。模型用时 P50 3.7 s" in out
+
+
+def test_audit_reports_the_corrected_scores_with_an_interval(monkeypatch, capsys):
+    assert invoke(monkeypatch, "--audit") == 0
+    out = capsys.readouterr().out
+    assert "planner 按抽检校正：要点召回 64.5%" in out and "no_planner 按抽检校正：要点召回 61.5%" in out
+    assert "引用忠实度 84.9%（95% 区间 67.8% 到 93.4%，抽检 29 条）" in out
+
+
+def test_correction_weights_each_verdict_by_how_often_it_was_right():
+    from eval.real_results import corrected_rate
+
+    # 80 of 100 judged yes. Reviewed: 9 of 10 yes verdicts hold, 1 of 10 no verdicts should be yes.
+    reviewed = [("是", "是")] * 9 + [("是", "否")] + [("否", "是")] + [("否", "否")] * 9
+    rate, low, high = corrected_rate(80, 100, reviewed)
+    assert rate == pytest.approx(74.0)
+    assert 45 < low < rate < high < 85
+    more = corrected_rate(80, 100, reviewed * 10)
+    assert more[0] == pytest.approx(74.0) and more[2] - more[1] < (high - low) / 2
+
+
+def test_correction_needs_reviews_of_both_verdicts():
+    from eval.real_results import corrected_rate
+
+    assert corrected_rate(80, 100, [("是", "是")]) is None
+    assert corrected_rate(100, 100, [("是", "是")]) is not None
